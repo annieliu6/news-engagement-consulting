@@ -1,0 +1,635 @@
+---
+title: "General code file"
+author: "Group 5: Annie, Henry, Maya, Mingxuan, Nishika"
+date: "December 2026"
+output: html_document
+---
+
+```{r setup}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+library(ggplot2)
+library(dplyr)
+library(sandwich)
+library(broom)
+library(marginaleffects)
+library(glmnet)
+library(pROC)
+library(car)
+library(scales)
+```
+
+```{r}
+set.seed(123456)
+```
+
+
+## Data preparation
+
+```{r}
+data <- read.csv("Group5Data.csv")
+
+entertainment <- data |>
+  filter(data_channel_is_entertainment == 1) |>
+  select(-url, -timedelta, -starts_with("data_channel_is_"))
+```
+
+```{r}
+entertainment <- entertainment |>
+  mutate(
+    day_of_week = case_when(
+      weekday_is_monday == 1 ~ "Monday",
+      weekday_is_tuesday == 1 ~ "Tuesday",
+      weekday_is_wednesday == 1 ~ "Wednesday",
+      weekday_is_thursday == 1 ~ "Thursday",
+      weekday_is_friday == 1 ~ "Friday",
+      weekday_is_saturday == 1 ~ "Saturday",
+      weekday_is_sunday == 1 ~ "Sunday"),
+    day_of_week = factor(day_of_week,
+      levels = c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"))
+  ) |>
+  select(-starts_with("weekday_is_"))
+```
+
+## Transforming response variable
+
+```{r}
+entertainment$log_shares <- log(entertainment$shares)
+
+entertainment <- entertainment |>
+  select(
+    shares, log_shares,
+    day_of_week, is_weekend,
+    num_imgs, num_videos,
+    starts_with("global_"), rate_positive_words, rate_negative_words,
+    avg_positive_polarity, min_positive_polarity, max_positive_polarity,
+    avg_negative_polarity, min_negative_polarity, max_negative_polarity,
+    title_subjectivity, abs_title_subjectivity, title_sentiment_polarity, abs_title_sentiment_polarity,
+    starts_with("n_"), num_hrefs, num_self_hrefs,
+    starts_with("kw_"), starts_with("LDA_"), -n_non_stop_words
+  ) |> 
+  filter(between(n_unique_tokens, 0, 1))
+```
+
+The original response variable `shares` is highly right-skewed, so we modeled its log transformation.
+
+
+## Definition of highly shared articles
+
+```{r}
+top_data <- entertainment
+
+cutoff_5 <- quantile(entertainment$shares, 0.95)
+cutoff_10 <- quantile(entertainment$shares, 0.90)
+cutoff_25 <- quantile(entertainment$shares, 0.75)
+
+top_data <- entertainment |>
+  mutate(
+    top_5 = shares >= cutoff_5, 
+    top_10 = shares >= cutoff_10, 
+    top_25 = shares >= cutoff_25
+  )
+
+c(cutoff_5, cutoff_10, cutoff_25)
+colSums(top_data[, c("top_5", "top_10", "top_25")])
+```
+
+We checked the top 5%, 10%, and 25% of shares. We use the 10% cutoff as our definition of a top-performing article.
+
+## Models and confidence intervals
+
+### Multiple Linear and Polynomial Regressions
+
+```{r}
+base_model <- lm(log_shares ~ 1, entertainment)
+
+simple_model <- lm(log_shares ~ day_of_week + num_imgs + num_videos + 
+                     global_sentiment_polarity + global_subjectivity + title_subjectivity, 
+                   entertainment)
+
+full_model <- lm(log_shares ~ . - shares - is_weekend - LDA_04, entertainment)
+```
+
+```{r}
+poly_model <- lm(log_shares ~ . - shares - is_weekend - LDA_04 - n_non_stop_unique_tokens - 
+                   num_imgs - num_videos - n_tokens_title - n_tokens_content - n_unique_tokens - 
+                   num_hrefs - num_self_hrefs - global_subjectivity - global_sentiment_polarity - 
+                   title_subjectivity - title_sentiment_polarity + 
+                   poly(num_imgs, 2) + poly(num_videos, 2) + poly(n_tokens_title, 2) + 
+                   poly(n_tokens_content, 2) + poly(n_unique_tokens, 2) + 
+                   poly(num_hrefs, 2) + poly(num_self_hrefs, 2) + 
+                   poly(global_subjectivity, 2) + poly(global_sentiment_polarity, 2) +
+                   poly(title_subjectivity, 2) + poly(title_sentiment_polarity, 2),
+                 entertainment)
+
+summary(poly_model)
+car::vif(poly_model)
+```
+
+```{r}
+# used VIF to reduce multicollinearity; settled on model 5
+
+poly_model2 <- update(poly_model, . ~ . - abs_title_subjectivity - abs_title_sentiment_polarity)
+poly_model3 <- update(poly_model2, . ~ . - rate_positive_words)
+poly_model4 <- update(poly_model3, . ~ . - kw_avg_min)
+
+poly_model5 <- update(poly_model4, . ~ . - LDA_03 + LDA_04)
+
+car::vif(poly_model5)
+anova(poly_model5, poly_model)
+summary(poly_model5)
+
+poly_model_weekend <- update(poly_model5, ~ . - day_of_week + is_weekend)
+```
+
+```{r}
+par(mfrow = c(2, 2))
+
+plot(poly_model5, which = c(1, 2, 3, 5))
+
+par(mfrow = c(1, 1))
+```
+
+
+### Logistic Regression
+
+```{r}
+# models for predicting top x% rate
+model_10 <- glm(top_10 ~ is_weekend + num_imgs + num_videos + n_tokens_content + 
+                  kw_avg_avg + global_subjectivity + global_sentiment_polarity + 
+                  title_subjectivity + title_sentiment_polarity,
+                top_data, family = binomial)
+
+model_5 <- update(model_10, top_5 ~ .)
+model_25 <- update(model_10, top_25 ~ .)
+
+model_10_day <- update(model_10, . ~ . - is_weekend + day_of_week)
+
+vif(model_10)
+summary(model_10)
+```
+
+### Confidence Intervals
+
+```{r}
+# estimated % change in mean shares, with 95% CI
+share_change <- function(model, variable, from, to) {
+
+  result <- avg_comparisons(
+    model,
+    variables = setNames(list(c(from, to)), variable),
+    vcov = "HC3"
+  )
+
+  100 * (exp(result[, c("estimate", "conf.low", "conf.high")]) - 1)
+}
+
+share_change(poly_model5, "num_videos", 0, 1)
+```
+
+This function gives the estimated percentage difference in geometric mean shares associated with increasing the number of images from one to three, along with its 95% confidence interval.
+
+The percentage difference is calculated as 100 times (exp(estimated log-share contrast) - 1). It describes a ratio of geometric mean shares, not necessarily arithmetic mean shares. Logistic contrasts are expressed as percentage-point differences in adjusted probabilities. All estimates are associations rather than causal effects.
+
+```{r}
+# estimated % difference in probability of reaching top x% of shares
+prob_change <- function(model, variable, from, to) {
+  result <- avg_comparisons(
+    model,
+    variables = setNames(list(c(from, to)), variable),
+    type = "response",
+    vcov = "HC3"
+  )
+
+  100 * result[, c("estimate", "conf.low", "conf.high")]
+}
+
+prob_change(model_10, "num_videos", 0, 1)
+```
+
+```{r}
+# plots estimate and 95% CI
+show_effects <- function(results, x_label) {
+  ggplot(results, aes(x = estimate, y = Comparison)) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    geom_errorbar(
+      aes(xmin = conf.low, xmax = conf.high),
+      orientation = "y", width = 0.2
+    ) +
+    geom_point(size = 2.5) +
+    labs(x = x_label, y = NULL) +
+    theme_minimal()
+}
+```
+
+
+# Results (additional code)
+
+## Publication timing
+
+```{r}
+timing <- bind_rows(
+  share_change(poly_model_weekend, "is_weekend", 0, 1),
+  share_change(poly_model5, "day_of_week", "Monday", "Saturday"),
+  share_change(poly_model5, "day_of_week", "Monday", "Sunday")
+)
+
+timing$Comparison <- c(
+  "Weekday to weekend",
+  "Monday to Saturday",
+  "Monday to Sunday"
+)
+
+show_effects(timing, "Percentage difference in shares (%)")
+timing
+```
+
+
+## Images and videos
+
+```{r}
+media_effects <- bind_rows(
+  share_change(poly_model5, "num_imgs", 0, 1),
+  share_change(poly_model5, "num_imgs", 1, 3),
+  share_change(poly_model5, "num_imgs", 3, 5),
+  share_change(poly_model5, "num_videos", 0, 1),
+  share_change(poly_model5, "num_videos", 1, 2)
+)
+
+media_effects$Comparison <- c(
+  "0 to 1 image",
+  "1 to 3 images",
+  "3 to 5 images",
+  "0 to 1 video",
+  "1 to 2 videos"
+)
+
+show_effects(media_effects, "Percentage Difference in Shares (%)")
+media_effects
+```
+
+```{r}
+media_prob <- bind_rows(
+  prob_change(model_10, "num_imgs", 0, 1),
+  prob_change(model_10, "num_imgs", 1, 3),
+  prob_change(model_10, "num_imgs", 3, 5),
+  prob_change(model_10, "num_videos", 0, 1),
+  prob_change(model_10, "num_videos", 1, 2)
+)
+
+media_prob$Comparison <- media_effects$Comparison
+
+show_effects(media_prob, "Difference in Top 10% Probability (pp)")
+media_prob
+```
+
+## Factual vs opinionated
+
+```{r}
+writing_effects <- bind_rows(
+  share_change(poly_model5, "global_subjectivity", 0.1, 0.2),
+  share_change(poly_model5, "global_subjectivity", 0.3, 0.4),
+  share_change(poly_model5, "global_subjectivity", 0.5, 0.6),
+  share_change(poly_model5, "global_sentiment_polarity", -0.1, 0),
+  share_change(poly_model5, "global_sentiment_polarity", 0.1, 0.2),
+  share_change(poly_model5, "global_sentiment_polarity", 0.3, 0.4)
+)
+
+writing_effects$Comparison <- c(
+  "Subjectivity: 0.1 to 0.2",
+  "Subjectivity: 0.3 to 0.4",
+  "Subjectivity: 0.5 to 0.6",
+  "Polarity: -0.1 to 0",
+  "Polarity: 0.1 to 0.2",
+  "Polarity: 0.3 to 0.4"
+)
+
+show_effects(writing_effects, "Percentage Difference in Shares (%)")
+writing_effects
+```
+
+```{r}
+title_effects <- bind_rows(
+  share_change(poly_model5, "title_subjectivity", 0.1, 0.2),
+  share_change(poly_model5, "title_subjectivity", 0.3, 0.4),
+  share_change(poly_model5, "title_subjectivity", 0.5, 0.6),
+  share_change(poly_model5, "title_sentiment_polarity", -0.1, 0),
+  share_change(poly_model5, "title_sentiment_polarity", 0.1, 0.2),
+  share_change(poly_model5, "title_sentiment_polarity", 0.3, 0.4)
+)
+
+title_effects$Comparison <- writing_effects$Comparison
+
+show_effects(title_effects, "Percentage difference in typical shares (%)")
+title_effects
+```
+
+
+## Characteristics of top 10% shared articles
+
+### Article Length
+
+```{r}
+# separate into 5 groups of equal size by article length
+length_summary <- top_data |>
+  mutate(length_group = ntile(n_tokens_content, 5)) |>
+  group_by(length_group) |>
+  summarise(
+    n_articles = n(),
+    min_length = min(n_tokens_content),
+    max_length = max(n_tokens_content),
+    top_10_count = sum(top_10),
+    top_10_rate = mean(top_10) * 100
+  )
+
+length_summary
+
+ggplot(length_summary,
+       aes(x = factor(length_group), y = top_10_rate)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = paste0(round(top_10_rate, 1), "%")),
+            vjust = -0.4) +
+  labs(
+    title = "Top 10% Share Rate by Article Length",
+    x = "Article Length Group (Shortest to Longest)",
+    y = "Top 10% Rate (%)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# estimated % change in mean shares from 200 to 400 tokens
+share_change(poly_model5, "n_tokens_content", 200, 400)
+
+# estimated % probability change of being top-performing from 200 to 400 tokens
+prob_change(model_10, "n_tokens_content", 200, 400)
+```
+
+
+### Historical keyword popularity
+
+```{r}
+keyword_summary <- top_data |>
+  mutate(keyword_group = ntile(kw_avg_avg, 5)) |>
+  group_by(keyword_group) |>
+  summarise(
+    n_articles = n(),
+    min_length = min(kw_avg_avg),
+    max_length = max(kw_avg_avg),
+    median_keyword = median(kw_avg_avg),
+    top_10_count = sum(top_10),
+    top_10_rate = mean(top_10) * 100
+  )
+
+keyword_summary
+
+ggplot(keyword_summary,
+       aes(x = factor(keyword_group), y = top_10_rate)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = paste0(round(top_10_rate, 1), "%")),
+            vjust = -0.4) +
+  labs(
+    title = "Top 10% Share Rate by Historical Keyword Popularity",
+    x = "Historical Keyword Popularity Group (Lowest to Highest)",
+    y = "Percentage of Articles in the Top 10%"
+  ) +
+  expand_limits(y = max(keyword_summary$top_10_rate) * 1.1) +
+  theme_minimal()
+```
+
+```{r}
+share_change(poly_model5, "kw_avg_avg", 3000, 4000)
+prob_change(model_10, "kw_avg_avg", 3000, 4000)
+```
+
+### Hyperlinks
+
+```{r}
+href_summary <- top_data |>
+  mutate(href_group = ntile(num_hrefs, 5)) |>
+  group_by(href_group) |>
+  summarise(
+    n_articles = n(),
+    min_hrefs = min(num_hrefs),
+    max_hrefs = max(num_hrefs),
+    top_10_count = sum(top_10),
+    top_10_rate = mean(top_10) * 100
+  )
+href_summary
+
+# density graph comparing the two groups
+ggplot(top_data, aes(num_hrefs, fill = factor(top_10))) +
+  geom_density(alpha = 0.4) +
+  coord_cartesian(xlim = c(0, 40)) +
+  scale_fill_manual(values = c("gray70", "steelblue"),
+                    labels = c("Other articles", "Top 10%")) +
+  labs(title = "Distribution of Hyperlinks by Sharing Performance",
+       x = "Number of Hyperlinks", y = "Density", fill = "Article Group") +
+  theme_minimal()
+```
+
+```{r}
+model_10_href <- update(model_10, . ~ . + num_hrefs)
+
+summary(model_10_href)
+vif(model_10_href)
+
+# estimated % probability change of being top-performing from 5 to 10 hyperlinks
+prob_change(model_10_href, "num_hrefs", 5, 10)
+```
+
+### Forest plot
+
+```{r}
+results <- bind_rows(
+  "Top 5%" = tidy(model_5, conf.int = TRUE, exponentiate = TRUE),
+  "Top 10%" = tidy(model_10, conf.int = TRUE, exponentiate = TRUE),
+  "Top 25%" = tidy(model_25, conf.int = TRUE, exponentiate = TRUE),
+  .id = "threshold"
+) |>
+  filter(term != "(Intercept)")
+
+increments <- c(
+  is_weekend = 1,
+  num_imgs = 2,
+  num_videos = 1,
+  n_tokens_content = 100,
+  kw_avg_avg = 500,
+  global_subjectivity = 0.1,
+  global_sentiment_polarity = 0.1,
+  title_subjectivity = 0.1,
+  title_sentiment_polarity = 0.1
+)
+
+results <- results |>
+  mutate(
+    across(c(estimate, conf.low, conf.high), ~ .x^increments[term]),
+    term = dplyr::recode(
+      term,
+      "is_weekend" = "Weekend vs. weekday",
+      "num_imgs" = "2 additional images",
+      "num_videos" = "1 additional video",
+      "n_tokens_content" = "100 additional tokens",
+      "kw_avg_avg" = "Keyword popularity (+500)",
+      "global_subjectivity" = "Content subjectivity (+0.1)",
+      "global_sentiment_polarity" = "Content polarity (+0.1)",
+      "title_subjectivity" = "Title subjectivity (+0.1)",
+      "title_sentiment_polarity" = "Title polarity (+0.1)"
+    ),
+    threshold = factor(threshold, levels = c("Top 5%", "Top 10%", "Top 25%"))
+  )
+
+ggplot(results, aes(estimate, term, color = threshold)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_point(position = position_dodge(0.6)) +
+  geom_errorbar(
+    aes(xmin = conf.low, xmax = conf.high),
+    position = position_dodge(0.6),
+    orientation = "y", width = 0.2
+  ) +
+  scale_x_log10() +
+  labs(title = "Characteristics of Highly Shared Articles",
+       x = "Odds Ratio (95% CI)", y = NULL,
+       color = "Threshold") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Predictive performance
+
+### Model evaluation
+
+```{r}
+idx <- sample(nrow(entertainment), floor(0.8 * nrow(entertainment)))
+
+train <- entertainment[idx, ] # 80% of data used to train models
+test <- entertainment[-idx, ] # 20% to evaluate predictive performance
+
+train_cutoff <- quantile(train$shares, 0.90)
+```
+
+```{r}
+# fit regression model using train data
+fits <- list(
+  Baseline = lm(log_shares ~ 1, train),
+  Full_Linear = lm(formula(full_model), train),
+  Full_Polynomial = lm(formula(poly_model), train),
+  Reduced_Polynomial = lm(formula(poly_model5), train)
+)
+
+preds <- lapply(fits, predict, test) # predicted log_shares for test data
+
+# LASSO with cross-validation
+poly_train <- fits$Reduced_Polynomial
+
+xtrain <- model.matrix(poly_train)[, -1]
+xtest <- model.matrix(delete.response(terms(poly_train)), test)[, -1]
+
+lasso <- cv.glmnet(xtrain, train$log_shares, alpha = 1)
+
+preds$LASSO <- as.numeric(predict(lasso, newx = xtest, s = "lambda.min"))
+```
+
+```{r}
+y <- test$log_shares # actual log_shares in test data
+
+# compare predictive performance for models
+data.frame(
+  Model = names(preds),
+  RMSE = sapply(preds, function(p) sqrt(mean((y - p)^2))),
+  MAE = sapply(preds, function(p) mean(abs(y - p))),
+  Test_R2 = sapply(preds, function(p)
+    1 - sum((y - p)^2) / sum((y - preds$Baseline)^2))
+)
+```
+
+
+### Top 10% logistic regression evaluation
+
+```{r}
+train$top_10 <- train$shares >= train_cutoff
+test$top_10 <- test$shares >= train_cutoff
+
+logistic_train <- glm(formula(model_10), train, family = binomial)
+prob_pred <- predict(logistic_train, test, type = "response")
+```
+
+```{r}
+roc_obj <- roc(test$top_10, prob_pred, levels = c(FALSE, TRUE), direction = "<")
+
+auc(roc_obj)
+ci.auc(roc_obj)
+
+plot(roc_obj, col = "steelblue", lwd = 2, legacy.axes = TRUE, main = "ROC Curve")
+
+c(Baseline = mean((test$top_10 - mean(train$top_10))^2),
+  Logistic = mean((test$top_10 - prob_pred)^2))
+```
+
+## Combined editorial scenario
+
+Baseline: Monday, 1 image, 0 videos, 400 words, 0.1 title subjectivity, -0.2 title sentiment polarity
+
+Recommended: Sunday, 3 images, 1 video, 200 words, 0.5 title subjectivity, 0.2 title sentiment polarity
+
+### Estimated percentage difference in shares
+
+```{r}
+baseline <- entertainment |>
+  mutate(
+    Scenario = "Baseline",
+    day_of_week = "Monday",
+    is_weekend = 0,
+    num_imgs = 1,
+    num_videos = 0,
+    n_tokens_content = 400,
+    title_subjectivity = 0.1,
+    title_sentiment_polarity = -0.2
+  )
+
+recommended <- entertainment |>
+  mutate(
+    Scenario = "Recommended",
+    day_of_week = "Sunday",
+    is_weekend = 1,
+    num_imgs = 3,
+    num_videos = 1,
+    n_tokens_content = 200,
+    title_subjectivity = 0.5,
+    title_sentiment_polarity = 0.2
+  )
+
+scenario_data <- bind_rows(baseline, recommended)
+```
+
+### Predicted typical shares
+
+```{r}
+# estimated mean log_shares for each scenario
+scenario_shares <- avg_predictions(poly_model5, scenario_data, by = "Scenario", vcov = "HC3")
+
+# estimated top 10% probabilities for each scenario
+scenario_predictions <- avg_predictions(model_10_day, scenario_data,
+                                        by = "Scenario", type = "response", vcov = "HC3")
+
+data.frame(
+  Scenario = scenario_shares$Scenario,
+  Typical_shares = exp(scenario_shares$estimate),
+  Top_10_probability = 100 * scenario_predictions$estimate
+)
+```
+
+### Estimated differences and 95% CI
+
+```{r}
+scenario_effect <- avg_predictions(poly_model5, scenario_data, by = "Scenario", 
+                                   hypothesis = "b2 - b1 = 0", vcov = "HC3")
+
+# % difference in typical shares with 95% CI
+100 * (exp(scenario_effect[, c("estimate", "conf.low", "conf.high")]) - 1)
+
+scenario_prob <- avg_predictions(model_10_day, scenario_data, by = "Scenario", 
+                                 hypothesis = "b2 - b1 = 0", type = "response", vcov = "HC3")
+
+# % difference in top 10% probability with 95% CI
+100 * scenario_prob[, c("estimate", "conf.low", "conf.high")]
+```

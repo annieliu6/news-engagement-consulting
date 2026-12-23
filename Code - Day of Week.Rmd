@@ -1,0 +1,91 @@
+---
+title: "Weekends vs Weekdays"
+date: "2026-11-17"
+output: html_document
+---
+
+```{r setup, warning=FALSE, include=FALSE}
+library(dplyr)
+library(glmnet)
+library(ggplot2)
+```
+
+
+
+```{r}
+data <- read.csv("Group5Data.csv")
+
+entertainment <- data |>
+  filter(data_channel_is_entertainment == 1) |>
+  select(-url, -timedelta, -starts_with("data_channel_is_"))
+
+head(entertainment)
+```
+
+```{r}
+
+entertainment <- entertainment |>
+  mutate(
+    day_of_week = case_when(
+      weekday_is_monday == 1 ~ "Monday",
+      weekday_is_tuesday == 1 ~ "Tuesday",
+      weekday_is_wednesday == 1 ~ "Wednesday",
+      weekday_is_thursday == 1 ~ "Thursday",
+      weekday_is_friday == 1 ~ "Friday",
+      weekday_is_saturday == 1 ~ "Saturday",
+      weekday_is_sunday == 1 ~ "Sunday"),
+    day_of_week = factor(day_of_week,
+      levels = c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"))
+  ) |>
+  select(-starts_with("weekday_is_"))
+
+entertainment$is_weekend <- with(entertainment, ifelse(entertainment$is_weekend == 1, "weekends", "weekdays"))
+                                         
+ entertainment$is_weekend <- factor(entertainment$is_weekend, levels=c("weekends", "weekdays"))                                   
+
+entertainment <- entertainment |> select(-starts_with("weekday_is_"))
+
+```
+
+```{r}
+entertainment$log_shares <- log(entertainment$shares)
+
+summary_dayofweek<- data.frame(entertainment |>
+  group_by(day_of_week) |>
+  summarise(n = n(), mean_shares = mean(shares), median_shares = median(shares), mean_log_shares = mean(log_shares)))
+summary_dayofweek
+```
+
+```{r}
+summary_split<- data.frame(entertainment |>
+  group_by(is_weekend) |>
+  summarise(n = n(), mean_shares = mean(shares), median_shares = median(shares), mean_log_shares = mean(log_shares)))
+summary_split 
+
+```
+```{r}
+colnames(summary_split)[2] <- "mean_articles"
+summary_split[1, "mean_articles"] <- 916/2
+summary_split[2, "mean_articles"] <- 6141/5
+summary_split
+```
+
+```{r}
+ggplot(entertainment, aes(x = day_of_week, y = log_shares)) +
+  geom_boxplot() + labs(x= "days of week", y= "log(shares)")
+```
+
+```{r}
+ggplot(entertainment, aes(x = is_weekend, y = log_shares)) +
+    geom_boxplot() + labs(x= "day category", y= "log(shares)")
+
+```
+
+```{r}
+lm(shares ~ is_weekend, data = entertainment)
+lm(mean_shares ~ n, data = summary_dayofweek)
+
+# 1 less article= 0.86 more share? (higher share on weekends but few articles)
+```
+
+

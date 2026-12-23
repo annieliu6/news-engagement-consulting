@@ -1,0 +1,276 @@
+---
+title: "Consulting Project"
+output: html_document
+date: "2026-10-05"
+---
+
+```{r setup, warning=FALSE, include=FALSE}
+library(dplyr)
+library(glmnet)
+library(ggplot2)
+```
+
+## Primary Business Question
+
+What article characteristics are associated with increased shares of Entertainment content, and which characteristics provide actionable opportunities to increase article revenue?
+
+```{r}
+data <- read.csv("Group5Data.csv")
+
+entertainment <- data |>
+  filter(data_channel_is_entertainment == 1) |>
+  select(-url, -timedelta, -starts_with("data_channel_is_"))
+```
+
+```{r}
+entertainment <- entertainment |>
+  mutate(
+    day_of_week = case_when(
+      weekday_is_monday == 1 ~ "Monday",
+      weekday_is_tuesday == 1 ~ "Tuesday",
+      weekday_is_wednesday == 1 ~ "Wednesday",
+      weekday_is_thursday == 1 ~ "Thursday",
+      weekday_is_friday == 1 ~ "Friday",
+      weekday_is_saturday == 1 ~ "Saturday",
+      weekday_is_sunday == 1 ~ "Sunday"),
+    day_of_week = factor(day_of_week,
+      levels = c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"))
+  ) |>
+  select(-starts_with("weekday_is_"))
+```
+
+# Exploratory Data Analysis
+
+```{r}
+entertainment |>
+  summarise(n_articles = n(), mean_shares = mean(shares), median_shares = median(shares),
+            max_shares = max(shares), min_shares = min(shares), sd_shares = sd(shares))
+```
+
+There are extremely large values of shares that can skew the analysis, so we will apply a log transformation. Since there are no articles with 0 shares, we don't need to worry about log(0).
+
+```{r}
+ggplot(entertainment, aes(n_non_stop_words, shares)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm")
+```
+
+We found later that n_non_stop_words only had one extremely large value while all other values are the same, so we will remove it from the dataset. The variable n_unique_tokens also had one invalid value, so we removed that observation.
+
+```{r}
+entertainment$log_shares <- log(entertainment$shares)
+
+entertainment <- entertainment |>
+  select(
+    shares, log_shares,
+    day_of_week, is_weekend,
+    num_imgs, num_videos,
+    starts_with("global_"), rate_positive_words, rate_negative_words,
+    avg_positive_polarity, min_positive_polarity, max_positive_polarity,
+    avg_negative_polarity, min_negative_polarity, max_negative_polarity,
+    title_subjectivity, abs_title_subjectivity, title_sentiment_polarity, abs_title_sentiment_polarity,
+    starts_with("n_"), num_hrefs, num_self_hrefs,
+    starts_with("kw_"), starts_with("LDA_"), -n_non_stop_words
+  ) |> 
+  filter(between(n_unique_tokens, 0, 1))
+```
+
+
+
+## Day of the week
+
+```{r}
+entertainment |>
+  group_by(day_of_week) |>
+  summarise(number_of_articles = n(), mean_shares = mean(shares), median_shares = median(shares), mean_log_shares = mean(log_shares))
+```
+
+```{r}
+ggplot(entertainment, aes(day_of_week, shares)) +
+  geom_boxplot()
+```
+
+As shown by the graph, using regular shares without a log transformation can make differences harder to see.
+
+```{r}
+ggplot(entertainment, aes(day_of_week, log_shares)) +
+  geom_boxplot()
+```
+
+Weekends have noticeably higher shares.
+
+
+## Visuals - images and videos
+
+```{r}
+ggplot(entertainment, aes(num_imgs, log_shares)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm") +
+  labs(x = "Number of Images", y = "Log-transformed Shares", title = "Images vs. Log-transformed Shares")
+```
+
+Shares tend to increase as the number of images increases.
+
+```{r}
+ggplot(entertainment, aes(num_videos, log_shares)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm") +
+  labs(x = "Number of Videos", y = "Log-transformed Shares", title = "Videos vs. Log-transformed Shares")
+```
+
+No noticeable linear trend.
+
+
+## Polarity
+
+```{r}
+ggplot(entertainment, aes(global_sentiment_polarity, log_shares)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm")
+```
+
+More positive articles tend to get more shares than negative articles. However, majority of articles are positive.
+
+```{r}
+ggplot(entertainment, aes(global_subjectivity, log_shares)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm")
+```
+
+More opinion-based articles tend to get more shares than more fact-based articles. The slope seems rather steep.
+
+```{r}
+ggplot(entertainment, aes(title_subjectivity, log_shares)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm")
+```
+
+No noticeable linear trend.
+
+
+# Linear Regression
+
+```{r}
+model1 <- lm(log_shares ~ day_of_week + num_imgs + num_videos + 
+               global_sentiment_polarity + global_subjectivity + title_subjectivity, 
+             entertainment)
+
+summary(model1) # simple model with only variables of interest
+```
+
+```{r}
+model2 <- lm(log_shares ~ . - shares - is_weekend - LDA_04, entertainment)
+
+summary(model2) # full linear model
+```
+
+```{r}
+anova(model1, model2)
+```
+
+This shows that model 2, with more variables, is statistically significantly better than model 1 in explaining changes in log_shares. So we can also explore variables outside of the ones the client was initially interested in.
+
+Model 2 explains 8.69% of the variation in log-transformed shares (shown by $R^2$). Some variable like num_imgs and n_tokens_content can get really large and may no longer have an affect on shares past a certain point, so we decided to try polynomial regression, squaring these variables.
+
+
+
+# Polynomial regression
+
+```{r}
+poly_model <- lm(log_shares ~ . - shares - is_weekend - LDA_04 - n_non_stop_unique_tokens - 
+                   num_imgs - num_videos - n_tokens_title - n_tokens_content - n_unique_tokens - 
+                   num_hrefs - num_self_hrefs - global_subjectivity - global_sentiment_polarity - 
+                   title_subjectivity - title_sentiment_polarity + 
+                   poly(num_imgs, 2) + poly(num_videos, 2) + poly(n_tokens_title, 2) + 
+                   poly(n_tokens_content, 2) + poly(n_unique_tokens, 2) + 
+                   poly(num_hrefs, 2) + poly(num_self_hrefs, 2) + 
+                   poly(global_subjectivity, 2) + poly(global_sentiment_polarity, 2) +
+                   poly(title_subjectivity, 2) + poly(title_sentiment_polarity, 2),
+                 entertainment)
+
+summary(poly_model)
+```
+
+```{r}
+anova(model2, poly_model)
+```
+
+This shows that the poly model is statistically significantly better than the linear regression model in explaining changes in log_shares. The poly model explains 8.95% of the variation in log-transformed shares (shown by $R^2$), which is a small increase from 8.69% for model2, so the improvement is relatively small. However, quantitative variables like num_imgs and num_videos can be explained more clearly.
+
+An $R^2$ of 8.95% also suggests that other factors not included in the dataset may also influence shares. 
+
+
+
+From the poly model, holding other variables constant, the statistically significant variables (p < 0.05) in mostly decreasing order are:
+
+- kw_avg_avg, kw_max_avg, kw_avg_min, kw_max_min, kw_min_avg, kw_min_max, kw_avg_max, kw_min_min (keyword variables). These variables describe historical keyword popularity and their high significance suggests that keywords is a reasonable predictor for article shares.
+- day_of_weekSunday: 50.5% more shares than Monday.
+- day_of_weekSaturday: 38.3% more shares than Monday.
+- global_subjectivity: a 0.1 increase (more opinionated) gets 5.33% more shares.
+- num_videos: linear coefficient is positive but quadratic coefficient is negative, which suggests shares initally increase, then decrease past a certain number of videos.
+- num_imgs: linear coefficient is positive but quadratic coefficient is negative, which suggests shares initally increase, then decrease past a certain number of images
+- num_hrefs (number of hyperlinks): each additional hyperlink gets 0.43% more shares, with a statistically insignificant quadratic term.
+
+We used $(e^{coefficient} - 1) * 100$ to calculate the percentage differences for log_share.
+
+## hyperlinks
+
+```{r}
+ggplot(entertainment, aes(num_hrefs, log_shares)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm")
+```
+
+## Images - quadratic
+
+```{r}
+b1 <- coef(poly_model)["num_imgs"]
+b2 <- coef(poly_model)["I(num_imgs^2)"]
+
+-b1 / (2 * b2) # highest point of the parabola (optimal number of images)
+
+ggplot(data.frame(x = c(0, max(entertainment$num_imgs))), aes(x = x)) +
+  stat_function(fun = function(x) b1*x + b2*x^2) +
+  labs(x = "Number of Images", y = "Contribution to Predicted Log Shares") +
+  theme_minimal()
+```
+
+The number of images that maximizes the predicted log_share is approximately 43-44 images.
+
+
+## Videos - quadratic
+
+```{r}
+b1 <- coef(poly_model)["num_videos"]
+b2 <- coef(poly_model)["I(num_videos^2)"]
+
+-b1 / (2 * b2) # highest point of the parabola (number of videos that maximizes log_share)
+
+ggplot(data.frame(x = c(0, max(entertainment$num_videos))), aes(x = x)) +
+  stat_function(fun = function(x) b1*x + b2*x^2) +
+  labs(x = "Number of VIdeos", y = "Contribution to Predicted Log Shares") +
+  theme_minimal()
+```
+
+The number of videos that maximizes the predicted log_share is approximately 20 videos.
+
+
+```{r}
+mean(entertainment$num_imgs >= 43) * 100
+mean(entertainment$num_videos >= 20) * 100
+```
+
+
+
+
+
+# Summary for log_shares
+
+- Historical keyword popularity, but needs more analysis to determine how it translates to practical recommendations
+- Weekends, especially Sunday
+- More opinionated than factual, but polarity doesn't seem to be statistically significant
+- Number of images and videos, but only up to a certain point
+- More hyperlinks
+
+
+
